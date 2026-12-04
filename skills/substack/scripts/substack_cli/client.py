@@ -1,8 +1,10 @@
 """Substack CLI — HTTP client: transport, retries, rate limiting, errors."""
 import json
+import re
 import sys
 import time
 from typing import Any, Literal, Optional
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from rich.console import Console
@@ -27,6 +29,12 @@ SUBSTACK_COM = "https://substack.com"  # host "A"
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_MIN_INTERVAL = 1.0
 DEFAULT_MAX_RETRIES = 3
+
+# download(): redirect statuses followed by hand, and the hop limit.
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+_MAX_DOWNLOAD_REDIRECTS = 5
+# A URL query string in an error message may be a pre-signed credential.
+_URL_QUERY_RE = re.compile(r"(https?://[^\s'\"?]+)\?[^\s'\"]*")
 
 # Methods safe to retry after a transport error (timeout/connection reset) —
 # i.e. where re-sending cannot cause a duplicate server-side effect. POST is
@@ -270,63 +278,56 @@ class SubstackClient:
     def download(self, url: str) -> bytes:
         """Fetch a file URL returned by an export job and return raw bytes.
 
-        Handles two URL shapes observed in the wild:
+        URL shapes handled:
         - Relative path (e.g. "/api/v1/publication_export/<id>/file"): resolved
-          against the publication host; session cookies are sent (same origin).
-        - Absolute URL on the publication host: cookies are sent.
-        - Absolute URL on a DIFFERENT host (e.g. a pre-signed S3/GCS URL):
-          fetched WITHOUT the Substack session cookie to avoid leaking it to a
-          third-party storage host.  The URL itself is not logged (may contain
-          a pre-signed query string).
+          against the publication URL; session cookies are sent.
+        - Absolute URL on the publication origin: session cookies are sent.
+        - Absolute URL anywhere else (e.g. a pre-signed storage URL): fetched
+          WITHOUT the Substack session cookie, so it never reaches a third
+          party.
 
-        Not retried on transport errors — the simplest safe default is to
-        surface the error and let the caller decide.
-        Raises SubstackApiError on non-2xx or transport errors.
+        Redirects are followed by hand, one hop at a time (httpx does not
+        follow them unless asked), and each hop is classified again: the
+        cookie goes only to the publication origin over the publication's own
+        scheme, so a redirect to a storage host is fetched without it. Whether
+        the export file endpoint answers with the bytes or with a redirect has
+        not been observed (2026-12-04); both work.
 
-        NOTE: whether the file endpoint responds with raw CSV bytes or a
-        redirect to a pre-signed storage URL has not been directly observed
-        (2026-12-04).  httpx follows redirects by default; if the redirect
-        target is a third-party host, we detect the host mismatch and re-fetch
-        without cookies (see cross-host logic below).
+        Not retried on transport errors: surface the error and let the caller
+        decide. Raises SubstackApiError on non-2xx or transport errors. The URL
+        is never put in an error message (it may carry a pre-signed query).
         """
-        from urllib.parse import urlparse, urljoin
-
-        # Resolve relative URLs against the publication host.
-        if not url.startswith("http://") and not url.startswith("https://"):
-            url = urljoin(self._publication_url + "/", url.lstrip("/"))
-
-        pub_host = urlparse(self._publication_url).netloc
-        req_host = urlparse(url).netloc
+        pub = urlparse(self._publication_url)
+        pub_origin = (pub.scheme.lower(), pub.netloc.lower())
+        url = urljoin(self._publication_url + "/", url)
 
         self._throttle()
         try:
-            if req_host == pub_host:
-                # Same-origin: use the cookie-bearing client (follows redirects).
-                response = self._httpx_client.get(url)
+            for _ in range(_MAX_DOWNLOAD_REDIRECTS + 1):
+                target = urlparse(url)
+                if (target.scheme.lower(), target.netloc.lower()) == pub_origin:
+                    response = self._httpx_client.get(url, follow_redirects=False)
+                else:
+                    with httpx.Client(timeout=self._timeout) as anon_client:
+                        response = anon_client.get(url, follow_redirects=False)
+                location = response.headers.get("location")
+                if response.status_code in _REDIRECT_STATUSES and location:
+                    url = urljoin(url, location)
+                    continue
+                break
             else:
-                # Cross-origin (e.g. pre-signed S3): do NOT send Substack cookies.
-                with httpx.Client(timeout=self._timeout) as anon_client:
-                    response = anon_client.get(url)
+                raise SubstackApiError(
+                    f"Download failed: more than {_MAX_DOWNLOAD_REDIRECTS} redirects.",
+                    status_code=None,
+                )
         except httpx.HTTPError as exc:
             raise SubstackApiError(
-                self._redact_message(f"Download failed: {exc}"), status_code=None
+                self._redact_message(
+                    "Download failed: " + _URL_QUERY_RE.sub(r"\1?<redacted>", str(exc))
+                ),
+                status_code=None,
             ) from exc
         self._last_request_time = time.time()
-
-        # If the cookie-bearing client followed a redirect to a third-party
-        # host, re-fetch the final URL without cookies.  (httpx follows
-        # redirects transparently; response.url reflects the final URL.)
-        final_host = response.url.host if hasattr(response, "url") else pub_host
-        if req_host == pub_host and final_host and final_host != pub_host:
-            try:
-                with httpx.Client(timeout=self._timeout) as anon_client:
-                    response = anon_client.get(str(response.url))
-            except httpx.HTTPError as exc:
-                raise SubstackApiError(
-                    self._redact_message(f"Download (redirect) failed: {exc}"),
-                    status_code=None,
-                ) from exc
-
         self._raise_for_status(response)
         return response.content
 

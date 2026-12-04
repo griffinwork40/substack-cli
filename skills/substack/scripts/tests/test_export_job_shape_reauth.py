@@ -3,7 +3,7 @@
 Covers:
 - Real job shape (stage/url) recognised by poll_csv_export
 - Legacy job shape (status/download_url) still recognised
-- Stale finished job excluded by pre_existing_ids guard
+- Stale finished job excluded by exclude_ids guard
 - Relative URL download resolved against the publication host
 - Cross-host redirect followed WITHOUT Substack cookies
 - reauthentication_required 403 produces the sign-back-in hint
@@ -148,7 +148,7 @@ def test_poll_csv_export_legacy_shape_still_works():
 
 @respx.mock
 def test_poll_csv_export_ignores_stale_finished_job(monkeypatch):
-    """A finished job whose id is in _pre_existing_ids must NOT be returned.
+    """A finished job whose id is in exclude_ids must NOT be returned.
     The poll should time out (raising SubstackApiError) rather than returning
     the stale job.
     """
@@ -179,7 +179,7 @@ def test_poll_csv_export_ignores_stale_finished_job(monkeypatch):
         poll_csv_export(
             client,
             timeout_s=1.0,
-            _pre_existing_ids={"OLD_JOB_ID"},
+            exclude_ids={"OLD_JOB_ID"},
         )
     msg = str(exc_info.value).lower()
     assert "did not complete" in msg or "timeout" in msg
@@ -187,7 +187,7 @@ def test_poll_csv_export_ignores_stale_finished_job(monkeypatch):
 
 @respx.mock
 def test_poll_csv_export_new_job_not_filtered_by_stale_guard():
-    """A job whose id is NOT in _pre_existing_ids is returned normally."""
+    """A job whose id is NOT in exclude_ids is returned normally."""
     new_job = {
         "id": "NEW_JOB_ID",
         "stage": "Finished",
@@ -201,7 +201,7 @@ def test_poll_csv_export_new_job_not_filtered_by_stale_guard():
     result = poll_csv_export(
         client,
         timeout_s=10.0,
-        _pre_existing_ids={"SOME_OTHER_ID"},
+        exclude_ids={"SOME_OTHER_ID"},
     )
     assert result["id"] == "NEW_JOB_ID"
 
@@ -331,3 +331,165 @@ def test_raise_for_status_non_json_403_gives_expiry_hint():
     msg = str(exc_info.value)
     assert "403" in msg
     assert "expired" in msg.lower() or "invalidated" in msg.lower()
+
+
+# ---------------------------------------------------------------------------
+# poll_csv_export — job_id pin
+# ---------------------------------------------------------------------------
+
+
+@respx.mock
+def test_poll_csv_export_job_id_pins_to_that_job():
+    """With job_id set, another finished job is ignored even if newer."""
+    respx.get(f"{PUB_URL}/api/v1/publication_export").mock(
+        return_value=httpx.Response(200, json=[
+            {"id": "OTHER", "stage": "Finished", "created_at": "2026-12-05T00:00:00.000Z",
+             "url": "/api/v1/publication_export/OTHER/file"},
+            {"id": "MINE", "stage": "Finished", "created_at": "2026-12-04T00:00:00.000Z",
+             "url": "/api/v1/publication_export/MINE/file"},
+        ])
+    )
+    result = poll_csv_export(_client(), timeout_s=10.0, job_id="MINE")
+    assert result["id"] == "MINE"
+
+
+# ---------------------------------------------------------------------------
+# download — redirects are followed by hand, cookies stay on the publication
+# ---------------------------------------------------------------------------
+
+FILE_PATH = "/api/v1/publication_export/NEWJOB/file"
+STORAGE_URL = "https://storage.example.com/exports/new.csv?X-Signature=SECRETSIG"
+
+
+def _has_cookie(call) -> bool:
+    return "cookie" in {k.lower() for k in call.request.headers.keys()}
+
+
+@respx.mock
+def test_download_follows_cross_host_redirect_without_cookies(no_sleep):
+    """The file endpoint redirects to storage: the cookie is sent to the
+    publication, and NOT to the storage host."""
+    csv_content = b"email\nnew@example.com\n"
+    pub_route = respx.get(f"{PUB_URL}{FILE_PATH}").mock(
+        return_value=httpx.Response(302, headers={"location": STORAGE_URL})
+    )
+    storage_route = respx.get(url__startswith="https://storage.example.com/").mock(
+        return_value=httpx.Response(200, content=csv_content)
+    )
+    assert download_csv(_client(), FILE_PATH) == csv_content
+    assert pub_route.call_count == 1 and storage_route.call_count == 1
+    assert _has_cookie(pub_route.calls[0])
+    assert not _has_cookie(storage_route.calls[0])
+
+
+@respx.mock
+def test_download_follows_same_host_relative_redirect_with_cookies(no_sleep):
+    """A relative redirect on the publication keeps the cookie."""
+    csv_content = b"email\nsame@example.com\n"
+    respx.get(f"{PUB_URL}{FILE_PATH}").mock(
+        return_value=httpx.Response(307, headers={"location": "/files/real.csv"})
+    )
+    final = respx.get(f"{PUB_URL}/files/real.csv").mock(
+        return_value=httpx.Response(200, content=csv_content)
+    )
+    assert download_csv(_client(), FILE_PATH) == csv_content
+    assert _has_cookie(final.calls[0])
+
+
+@respx.mock
+def test_download_does_not_send_cookies_over_plain_http(no_sleep):
+    """A redirect that downgrades to http:// on the same host gets no cookie."""
+    insecure = PUB_URL.replace("https://", "http://") + "/files/real.csv"
+    respx.get(f"{PUB_URL}{FILE_PATH}").mock(
+        return_value=httpx.Response(302, headers={"location": insecure})
+    )
+    final = respx.get(insecure).mock(return_value=httpx.Response(200, content=b"x"))
+    assert download_csv(_client(), FILE_PATH) == b"x"
+    assert not _has_cookie(final.calls[0])
+
+
+@respx.mock
+def test_download_gives_up_on_a_redirect_loop(no_sleep):
+    respx.get(f"{PUB_URL}{FILE_PATH}").mock(
+        return_value=httpx.Response(302, headers={"location": FILE_PATH})
+    )
+    with pytest.raises(SubstackApiError, match="redirects"):
+        download_csv(_client(), FILE_PATH)
+
+
+@respx.mock
+def test_download_error_does_not_leak_presigned_query(no_sleep):
+    """A transport error on the storage host must not print the signed query."""
+    respx.get(url__startswith="https://storage.example.com/").mock(
+        side_effect=httpx.ConnectError(f"cannot reach {STORAGE_URL}")
+    )
+    with pytest.raises(SubstackApiError) as excinfo:
+        download_csv(_client(), STORAGE_URL)
+    assert "SECRETSIG" not in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# `subscribers export` end to end against the real job shape
+# ---------------------------------------------------------------------------
+
+OLD_JOB = {
+    "id": "DMiwEgzvTFClI63ChQAxMQ", "publication_id": "6474466",
+    "created_at": "2026-11-30T01:27:49.769Z", "finished_at": "2026-11-30T01:32:23.892Z",
+    "url": "/api/v1/publication_export/DMiwEgzvTFClI63ChQAxMQ/file",
+    "stage": "Finished", "included_data": "['email_stats']",
+}
+NEW_JOB = {
+    "id": "NEWJOB", "publication_id": "6474466",
+    "created_at": "2026-12-04T20:00:00.000Z", "finished_at": "2026-12-04T20:03:00.000Z",
+    "url": FILE_PATH, "stage": "Finished", "included_data": "['email_stats']",
+}
+
+
+@respx.mock
+def test_export_cmd_real_shape_skips_stale_job_and_downloads_new_one(
+    authed_env, cli_runner, no_sleep
+):
+    """An older finished job is already listed. The command must wait for the
+    job it started and download that one, never the old file."""
+    new_csv = b"email\nfresh@example.com\n"
+    respx.post(f"{PUB_URL}/api/v1/publication_export").mock(
+        return_value=httpx.Response(200, json={})  # trigger response names no job
+    )
+    respx.get(f"{PUB_URL}/api/v1/publication_export").mock(
+        side_effect=[
+            httpx.Response(200, json=[OLD_JOB]),                       # snapshot
+            httpx.Response(200, json=[OLD_JOB]),                       # poll: not listed yet
+            httpx.Response(200, json=[dict(NEW_JOB, stage="Running", url=None), OLD_JOB]),
+            httpx.Response(200, json=[NEW_JOB, OLD_JOB]),              # poll: finished
+        ]
+    )
+    old_file = respx.get(f"{PUB_URL}{OLD_JOB['url']}").mock(
+        return_value=httpx.Response(200, content=b"email\nstale@example.com\n")
+    )
+    respx.get(f"{PUB_URL}{FILE_PATH}").mock(return_value=httpx.Response(200, content=new_csv))
+
+    from substack_cli.app import app
+    result = cli_runner.invoke(app, ["subscribers", "export"])
+    assert result.exit_code == 0, result.output
+    assert b"fresh@example.com" in result.stdout_bytes
+    assert b"stale@example.com" not in result.stdout_bytes
+    assert not old_file.called
+
+
+@respx.mock
+def test_export_cmd_does_not_trigger_when_snapshot_fails(authed_env, cli_runner, no_sleep):
+    """If the job list cannot be read first, nothing is started on the account."""
+    respx.get(f"{PUB_URL}/api/v1/publication_export").mock(
+        return_value=httpx.Response(403, json={
+            "error": "For your security, please sign out and sign back in to do this.",
+            "type": _REAUTH_TYPE,
+        })
+    )
+    trigger = respx.post(f"{PUB_URL}/api/v1/publication_export").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    from substack_cli.app import app
+    result = cli_runner.invoke(app, ["subscribers", "export"])
+    assert result.exit_code == 1
+    assert not trigger.called
+    assert "fresh sign-in" in result.output

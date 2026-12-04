@@ -493,7 +493,8 @@ def poll_csv_export(
     client: SubstackClient,
     *,
     timeout_s: float = _EXPORT_POLL_TIMEOUT_S,
-    _pre_existing_ids: Optional[set] = None,
+    exclude_ids: Optional[set] = None,
+    job_id: Optional[object] = None,
 ) -> dict:
     """Poll GET /api/v1/publication_export until a NEW job is done.
 
@@ -507,13 +508,11 @@ def poll_csv_export(
     Legacy shape also accepted:
       status == "complete" + absolute URL in `download_url`.
 
-    Stale-job guard: `_pre_existing_ids` is a set of job ids that existed
-    BEFORE the trigger POST.  Jobs whose id is in that set are ignored, so a
-    days-old "Finished" job is not mistaken for the one we just triggered.
-    When the trigger response contains the new job's id, callers should pass
-    just that id as a singleton set (see subscribers_export_cmd).  When
-    _pre_existing_ids is None, no filtering is applied (preserves existing
-    test behaviour that does not supply the guard).
+    Stale-job guard: a job that finished days ago must not be mistaken for
+    the one just triggered. Pass `job_id` (the id from the trigger response)
+    to consider only that job, and or `exclude_ids` (the ids that existed
+    BEFORE the trigger) to ignore those. With neither, every job is a
+    candidate: only safe when the caller knows there is no older job.
 
     NOTE: in-progress and failed stage names other than "Finished" have NOT
     been observed (2026-12-04) — the failed-state check below uses heuristic
@@ -534,7 +533,8 @@ def poll_csv_export(
         candidate_jobs = [
             j for j in jobs
             if isinstance(j, dict)
-            and (_pre_existing_ids is None or j.get("id") not in _pre_existing_ids)
+            and (exclude_ids is None or j.get("id") not in exclude_ids)
+            and (job_id is None or j.get("id") == job_id)
         ]
 
         # Check for a finished job among candidates.
@@ -950,10 +950,12 @@ def subscribers_export_cmd(
     large lists. The command:
 
     \b
-    1. Triggers a new export job (POST /api/v1/publication_export).
-    2. Polls GET /api/v1/publication_export until the job is complete.
-    3. Downloads the CSV from the returned URL.
-    4. Writes the CSV to stdout (default) or --output FILE.
+    1. Lists existing export jobs (GET /api/v1/publication_export), so an
+       older finished job is never mistaken for the new one.
+    2. Triggers a new export job (POST /api/v1/publication_export).
+    3. Polls GET /api/v1/publication_export until the NEW job is finished.
+    4. Downloads the CSV from the job's URL.
+    5. Writes the CSV to stdout (default) or --output FILE.
 
     \b
     CONFIDENCE NOTE: The export endpoint is community-confirmed but the
@@ -963,38 +965,35 @@ def subscribers_export_cmd(
     try:
         client = _make_client()
 
-        # Snapshot existing job ids BEFORE triggering so we can ignore stale
-        # finished jobs (e.g. a job that finished days ago) when polling.
-        # If the GET fails we proceed without the guard rather than aborting.
-        pre_existing_ids: Optional[set] = None
-        try:
-            existing_raw = client.get("/api/v1/publication_export")
-            existing_jobs = _normalise_job_list(existing_raw)
-            pre_existing_ids = {
-                j.get("id") for j in existing_jobs
-                if isinstance(j, dict) and j.get("id") is not None
-            }
-        except SubstackApiError:
-            pass  # proceed without stale-job guard
+        # Snapshot existing job ids BEFORE triggering, so a job that finished
+        # days ago is not mistaken for the new one. If the snapshot fails we
+        # stop here, before starting anything on the account: without it an
+        # old export could be handed back as if it were fresh.
+        existing_jobs = _normalise_job_list(client.get("/api/v1/publication_export"))
+        pre_existing_ids = {
+            j.get("id") for j in existing_jobs
+            if isinstance(j, dict) and j.get("id") is not None
+        }
 
         print("Triggering CSV export job …", file=sys.stderr)
         trigger_resp = trigger_csv_export(client)
 
-        # If the trigger response contains the new job's id, use it as the
-        # sole pre-existing exclusion set so we pin to exactly that job.
-        # (Trigger response shape is unverified — guard defensively.)
-        if isinstance(trigger_resp, dict) and trigger_resp.get("id") is not None:
-            new_id = trigger_resp["id"]
-            # pre_existing_ids excludes everything EXCEPT new_id:
-            # rebuild it as "all ids we saw before PLUS nothing new".
-            # Actually: pre_existing_ids already excludes new_id because
-            # new_id wasn't in the list before the trigger. Keep as-is;
-            # just ensure new_id is not accidentally in the exclusion set.
-            if pre_existing_ids is not None:
-                pre_existing_ids.discard(new_id)
+        # When the trigger response names the new job, follow exactly that
+        # job. Its shape is unverified, so this is best effort; the snapshot
+        # above is the guard that always applies.
+        new_job_id = None
+        if isinstance(trigger_resp, dict):
+            candidate_id = trigger_resp.get("id")
+            if candidate_id is not None and candidate_id not in pre_existing_ids:
+                new_job_id = candidate_id
 
         print("Polling for export completion …", file=sys.stderr)
-        job = poll_csv_export(client, timeout_s=float(timeout), _pre_existing_ids=pre_existing_ids)
+        job = poll_csv_export(
+            client,
+            timeout_s=float(timeout),
+            exclude_ids=pre_existing_ids,
+            job_id=new_job_id,
+        )
 
         download_url = _job_download_url(job)
         if not download_url:
