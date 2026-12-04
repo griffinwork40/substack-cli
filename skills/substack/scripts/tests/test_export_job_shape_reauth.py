@@ -493,3 +493,144 @@ def test_export_cmd_does_not_trigger_when_snapshot_fails(authed_env, cli_runner,
     assert result.exit_code == 1
     assert not trigger.called
     assert "fresh sign-in" in result.output
+
+
+# ---------------------------------------------------------------------------
+# poll_csv_export — id-less job guard (Item 1 fix)
+# ---------------------------------------------------------------------------
+
+
+@respx.mock
+def test_poll_csv_export_idless_finished_job_excluded_when_guard_active(monkeypatch):
+    """An id-less finished job must NOT be returned when a guard is active.
+
+    This is the exact scenario the fix addresses: `None not in exclude_ids`
+    is True for any set, so before the fix an id-less job would leak through
+    the stale-job filter and be returned as the new export.
+
+    The poll should time out (raising SubstackApiError) rather than returning
+    the id-less job, and the timeout message should mention the ignored job.
+    """
+    idless_finished_job = {
+        # No "id" key — shape seen on some API responses
+        "stage": "Finished",
+        "url": "/api/v1/publication_export/IDLESS/file",
+        "created_at": "2026-11-01T00:00:00.000Z",
+    }
+    respx.get(f"{PUB_URL}/api/v1/publication_export").mock(
+        return_value=httpx.Response(200, json=[idless_finished_job])
+    )
+
+    import substack_cli.read as read_module
+    monkeypatch.setattr(read_module.time, "sleep", lambda *_: None)
+    call_count = {"n": 0}
+    original_time = read_module.time.time
+
+    def _fast_time():
+        call_count["n"] += 1
+        return original_time() + (9999 if call_count["n"] > 3 else 0)
+
+    monkeypatch.setattr(read_module.time, "time", _fast_time)
+
+    client = _client()
+    with pytest.raises(SubstackApiError) as exc_info:
+        poll_csv_export(
+            client,
+            timeout_s=1.0,
+            exclude_ids={"SOME_REAL_OLD_ID"},  # guard active (non-empty set)
+        )
+    msg = str(exc_info.value)
+    # Must time out, not return the id-less job
+    assert "did not complete" in msg.lower() or "timeout" in msg.lower()
+    # Timeout message must mention the ignored id-less job
+    assert "ignored" in msg.lower() and "no id" in msg.lower()
+
+
+@respx.mock
+def test_poll_csv_export_idless_finished_job_excluded_empty_exclude_ids(monkeypatch):
+    """An id-less finished job is also excluded when exclude_ids is an EMPTY
+    set (guard is active because exclude_ids is not None, even though it
+    contains no ids — this is the normal case when no jobs existed before
+    the trigger).
+    """
+    idless_finished_job = {
+        "stage": "Finished",
+        "url": "/api/v1/publication_export/IDLESS/file",
+        "created_at": "2026-11-01T00:00:00.000Z",
+    }
+    respx.get(f"{PUB_URL}/api/v1/publication_export").mock(
+        return_value=httpx.Response(200, json=[idless_finished_job])
+    )
+
+    import substack_cli.read as read_module
+    monkeypatch.setattr(read_module.time, "sleep", lambda *_: None)
+    call_count = {"n": 0}
+    original_time = read_module.time.time
+
+    def _fast_time():
+        call_count["n"] += 1
+        return original_time() + (9999 if call_count["n"] > 3 else 0)
+
+    monkeypatch.setattr(read_module.time, "time", _fast_time)
+
+    client = _client()
+    with pytest.raises(SubstackApiError) as exc_info:
+        poll_csv_export(
+            client,
+            timeout_s=1.0,
+            exclude_ids=set(),  # guard active: not None, but empty
+        )
+    msg = str(exc_info.value)
+    assert "did not complete" in msg.lower() or "timeout" in msg.lower()
+    assert "ignored" in msg.lower() and "no id" in msg.lower()
+
+
+@respx.mock
+def test_poll_csv_export_idless_job_returned_when_no_guard():
+    """When no guard is active (exclude_ids=None, job_id=None), an id-less
+    finished job IS returned — legacy / bare-list behaviour preserved.
+    """
+    idless_finished_job = {
+        "stage": "Finished",
+        "url": "/api/v1/publication_export/IDLESS/file",
+        "created_at": "2026-11-01T00:00:00.000Z",
+    }
+    respx.get(f"{PUB_URL}/api/v1/publication_export").mock(
+        return_value=httpx.Response(200, json=[idless_finished_job])
+    )
+    client = _client()
+    # No exclude_ids, no job_id — guard NOT active
+    result = poll_csv_export(client, timeout_s=10.0)
+    assert result["stage"] == "Finished"
+    assert result.get("id") is None
+
+
+@respx.mock
+def test_export_cmd_ignores_idless_stale_job_end_to_end(authed_env, cli_runner, no_sleep):
+    """The command path for the id-less case: an old finished job that the API
+    lists WITHOUT an id is in the pre-trigger snapshot and in every poll
+    response. It must never be downloaded; the job the command started is."""
+    idless_old = {k: v for k, v in OLD_JOB.items() if k != "id"}
+    idless_old["url"] = "/api/v1/publication_export/OLDNOID/file"
+    new_csv = b"email\nfresh@example.com\n"
+    respx.post(f"{PUB_URL}/api/v1/publication_export").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    respx.get(f"{PUB_URL}/api/v1/publication_export").mock(
+        side_effect=[
+            httpx.Response(200, json=[idless_old]),            # snapshot
+            httpx.Response(200, json=[idless_old]),            # poll: new job not listed yet
+            httpx.Response(200, json=[NEW_JOB, idless_old]),   # poll: new job finished
+        ]
+    )
+    old_file = respx.get(f"{PUB_URL}{idless_old['url']}").mock(
+        return_value=httpx.Response(200, content=b"email\nstale@example.com\n")
+    )
+    respx.get(f"{PUB_URL}{FILE_PATH}").mock(return_value=httpx.Response(200, content=new_csv))
+
+    from substack_cli.app import app
+    result = cli_runner.invoke(app, ["subscribers", "export"])
+    assert result.exit_code == 0, result.output
+    assert b"fresh@example.com" in result.stdout_bytes
+    assert b"stale@example.com" not in result.stdout_bytes
+    assert not old_file.called

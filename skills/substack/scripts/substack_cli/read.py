@@ -510,9 +510,15 @@ def poll_csv_export(
 
     Stale-job guard: a job that finished days ago must not be mistaken for
     the one just triggered. Pass `job_id` (the id from the trigger response)
-    to consider only that job, and or `exclude_ids` (the ids that existed
+    to consider only that job, and/or `exclude_ids` (the ids that existed
     BEFORE the trigger) to ignore those. With neither, every job is a
     candidate: only safe when the caller knows there is no older job.
+
+    Id-less jobs: when a guard is active (exclude_ids is not None OR job_id
+    is not None), any job that has no `id` field is silently dropped from
+    candidates — it cannot be distinguished from a pre-existing stale job.
+    When no guard is active, id-less jobs are kept (legacy / bare-list
+    responses with no ids still work).
 
     NOTE: in-progress and failed stage names other than "Finished" have NOT
     been observed (2026-12-04) — the failed-state check below uses heuristic
@@ -530,12 +536,24 @@ def poll_csv_export(
             )
 
         # Filter out jobs that pre-dated the trigger (stale-job guard).
+        # A guard is active when either exclude_ids or job_id is supplied
+        # (even an empty exclude_ids set means the caller opted in to
+        # stale-job filtering).  When a guard is active, drop id-less jobs:
+        # None is not in any exclude_ids set (so they would pass the
+        # exclude_ids check) but they cannot be identified as new, making
+        # them indistinguishable from old finished jobs without an id.
+        _guard_active = exclude_ids is not None or job_id is not None
         candidate_jobs = [
             j for j in jobs
             if isinstance(j, dict)
+            and (not _guard_active or j.get("id") is not None)
             and (exclude_ids is None or j.get("id") not in exclude_ids)
             and (job_id is None or j.get("id") == job_id)
         ]
+        _idless_ignored = (
+            sum(1 for j in jobs if isinstance(j, dict) and j.get("id") is None)
+            if _guard_active else 0
+        )
 
         # Check for a finished job among candidates.
         finished = [j for j in candidate_jobs if _job_is_finished(j)]
@@ -570,9 +588,14 @@ def poll_csv_export(
                 for j in candidate_jobs
                 if isinstance(j, dict)
             }
+            idless_note = (
+                f"; {_idless_ignored} job(s) ignored for having no id"
+                if _idless_ignored
+                else ""
+            )
             raise SubstackApiError(
                 f"CSV export did not complete within {timeout_s:.0f}s "
-                f"(last seen stages: {stages}). "
+                f"(last seen stages: {stages}{idless_note}). "
                 "Try again — large exports can take several minutes.",
                 status_code=None,
             )
