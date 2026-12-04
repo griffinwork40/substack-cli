@@ -101,8 +101,10 @@ pagination, no way to enumerate all subscribers. No export command exists.~~
 **Resolved:** `subscribers stats` now auto-paginates to fetch all subscribers (page size bumped to 100,
 limit=0 default triggers full enumeration). New `subscribers export` command added: triggers an async CSV
 export job (`POST /api/v1/publication_export`), polls `GET /api/v1/publication_export` until
-`status=="complete"`, downloads the CSV from the returned `download_url`, and writes to stdout or
-`--output FILE`. 15 tests added (`tests/test_read_csv_export.py`). Body shape of the trigger POST is
+the job finishes, downloads the CSV from the job's URL, and writes to stdout or
+`--output FILE`. (Corrected 2026-12-04: the live job shape is `stage: "Finished"` with a relative `url`,
+not `status=="complete"` with `download_url`; the command now lists existing jobs first so an older
+finished job is never returned as the new one, and it has still not been run end to end against Substack.) 15 tests added (`tests/test_read_csv_export.py`). Body shape of the trigger POST is
 `{}` (unverified — medium confidence; see TODO in `read.py:trigger_csv_export()` if the server returns 400).
 
 ### 5. Rich body authoring (lists, images-in-body, footnotes, paywall, embeds)

@@ -1,8 +1,10 @@
 """Substack CLI — HTTP client: transport, retries, rate limiting, errors."""
 import json
+import re
 import sys
 import time
 from typing import Any, Literal, Optional
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from rich.console import Console
@@ -10,7 +12,13 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from substack_cli.auth import build_headers, cookie_expiry_hint, redact
+from substack_cli.auth import (
+    _REAUTH_TYPE,
+    build_headers,
+    cookie_expiry_hint,
+    reauthentication_hint,
+    redact,
+)
 from substack_cli.models import extract_list, extract_pagination_meta
 
 # ---------------------------------------------------------------------------
@@ -21,6 +29,12 @@ SUBSTACK_COM = "https://substack.com"  # host "A"
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_MIN_INTERVAL = 1.0
 DEFAULT_MAX_RETRIES = 3
+
+# download(): redirect statuses followed by hand, and the hop limit.
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+_MAX_DOWNLOAD_REDIRECTS = 5
+# A URL query string in an error message may be a pre-signed credential.
+_URL_QUERY_RE = re.compile(r"(https?://[^\s'\"?]+)\?[^\s'\"]*")
 
 # Methods safe to retry after a transport error (timeout/connection reset) —
 # i.e. where re-sending cannot cause a duplicate server-side effect. POST is
@@ -117,12 +131,20 @@ class SubstackClient:
         # Build the base message
         message = f"Substack API error {status}: {body_str}"
 
-        # Append cookie expiry hint for 401/403
-        hint = cookie_expiry_hint(status)
-        if hint:
-            message = f"{message}\n{hint}"
-        elif status == 404:
-            message = f"Substack API error: {response.url.path} not found (404). {body_str}"
+        # Check for reauthentication_required BEFORE the generic 401/403 hint.
+        # Substack returns HTTP 403 with {"type": "reauthentication_required"}
+        # when a fresh browser sign-in is needed even though the session cookie
+        # is otherwise valid for other endpoints.  Gracefully fall back when
+        # the body is not JSON (body is a str in that case).
+        _body_type = body.get("type") if isinstance(body, dict) else None
+        if status == 403 and _body_type == _REAUTH_TYPE:
+            message = f"{message}\n{reauthentication_hint()}"
+        else:
+            hint = cookie_expiry_hint(status)
+            if hint:
+                message = f"{message}\n{hint}"
+            elif status == 404:
+                message = f"Substack API error: {response.url.path} not found (404). {body_str}"
 
         # Redact any cookie values that may have leaked into the message
         message = self._redact_message(message)
@@ -254,20 +276,56 @@ class SubstackClient:
         return self._request("DELETE", path, host=host, **params)
 
     def download(self, url: str) -> bytes:
-        """Fetch a raw URL (e.g. a pre-signed S3 download link) and return bytes.
+        """Fetch a file URL returned by an export job and return raw bytes.
 
-        Used for downloading CSV export files whose URL is an absolute HTTPS
-        address (not a publication-relative path). Throttled but NOT retried on
-        transport errors — re-requesting a pre-signed URL is safe, but the
-        simplest safe default is to surface the error and let the caller decide.
-        Raises SubstackApiError on non-2xx or transport errors.
+        URL shapes handled:
+        - Relative path (e.g. "/api/v1/publication_export/<id>/file"): resolved
+          against the publication URL; session cookies are sent.
+        - Absolute URL on the publication origin: session cookies are sent.
+        - Absolute URL anywhere else (e.g. a pre-signed storage URL): fetched
+          WITHOUT the Substack session cookie, so it never reaches a third
+          party.
+
+        Redirects are followed by hand, one hop at a time (httpx does not
+        follow them unless asked), and each hop is classified again: the
+        cookie goes only to the publication origin over the publication's own
+        scheme, so a redirect to a storage host is fetched without it. Whether
+        the export file endpoint answers with the bytes or with a redirect has
+        not been observed (2026-12-04); both work.
+
+        Not retried on transport errors: surface the error and let the caller
+        decide. Raises SubstackApiError on non-2xx or transport errors. The URL
+        is never put in an error message (it may carry a pre-signed query).
         """
+        pub = urlparse(self._publication_url)
+        pub_origin = (pub.scheme.lower(), pub.netloc.lower())
+        url = urljoin(self._publication_url + "/", url)
+
         self._throttle()
         try:
-            response = self._httpx_client.get(url)
+            for _ in range(_MAX_DOWNLOAD_REDIRECTS + 1):
+                target = urlparse(url)
+                if (target.scheme.lower(), target.netloc.lower()) == pub_origin:
+                    response = self._httpx_client.get(url, follow_redirects=False)
+                else:
+                    with httpx.Client(timeout=self._timeout) as anon_client:
+                        response = anon_client.get(url, follow_redirects=False)
+                location = response.headers.get("location")
+                if response.status_code in _REDIRECT_STATUSES and location:
+                    url = urljoin(url, location)
+                    continue
+                break
+            else:
+                raise SubstackApiError(
+                    f"Download failed: more than {_MAX_DOWNLOAD_REDIRECTS} redirects.",
+                    status_code=None,
+                )
         except httpx.HTTPError as exc:
             raise SubstackApiError(
-                self._redact_message(f"Download failed: {exc}"), status_code=None
+                self._redact_message(
+                    "Download failed: " + _URL_QUERY_RE.sub(r"\1?<redacted>", str(exc))
+                ),
+                status_code=None,
             ) from exc
         self._last_request_time = time.time()
         self._raise_for_status(response)

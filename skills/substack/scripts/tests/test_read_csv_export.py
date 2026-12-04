@@ -95,10 +95,15 @@ def test_poll_csv_export_handles_single_job_dict(fake_cookies, fake_publication_
 
 @respx.mock
 def test_poll_csv_export_picks_most_recent_when_multiple_complete(fake_cookies, fake_publication_url):
-    """When multiple complete jobs exist, the one with the highest id wins."""
+    """When multiple complete jobs exist, the most recent by created_at wins.
+    (Recency is determined by created_at ISO timestamp, not by numeric id —
+    real job ids are opaque strings, not ordered integers.)
+    """
     jobs = [
-        {"id": 3, "status": "complete", "download_url": "https://s3.example.com/old.csv"},
-        {"id": 9, "status": "complete", "download_url": "https://s3.example.com/new.csv"},
+        {"id": 3, "status": "complete", "download_url": "https://s3.example.com/old.csv",
+         "created_at": "2026-11-01T00:00:00.000Z"},
+        {"id": 9, "status": "complete", "download_url": "https://s3.example.com/new.csv",
+         "created_at": "2026-12-01T00:00:00.000Z"},
     ]
     respx.get(f"{fake_publication_url}/api/v1/publication_export").mock(
         return_value=httpx.Response(200, json=jobs)
@@ -244,10 +249,14 @@ def test_subscribers_export_cmd_writes_csv_to_stdout(
     respx.post(f"{fake_publication_url}/api/v1/publication_export").mock(
         return_value=httpx.Response(200, json={"id": 10, "status": "pending"})
     )
+    # First GET is the pre-trigger snapshot (no jobs yet); later GETs are the poll.
     respx.get(f"{fake_publication_url}/api/v1/publication_export").mock(
-        return_value=httpx.Response(
-            200, json=[{"id": 10, "status": "complete", "download_url": "https://s3.example.com/sub.csv"}]
-        )
+        side_effect=[
+            httpx.Response(200, json=[]),
+            httpx.Response(
+                200, json=[{"id": 10, "status": "complete", "download_url": "https://s3.example.com/sub.csv"}]
+            ),
+        ]
     )
     respx.get("https://s3.example.com/sub.csv").mock(
         return_value=httpx.Response(200, content=csv_bytes, headers={"content-type": "text/csv"})
@@ -270,10 +279,14 @@ def test_subscribers_export_cmd_writes_csv_to_file(
     respx.post(f"{fake_publication_url}/api/v1/publication_export").mock(
         return_value=httpx.Response(200, json={"id": 11, "status": "pending"})
     )
+    # First GET is the pre-trigger snapshot (no jobs yet); later GETs are the poll.
     respx.get(f"{fake_publication_url}/api/v1/publication_export").mock(
-        return_value=httpx.Response(
-            200, json=[{"id": 11, "status": "complete", "download_url": "https://s3.example.com/c.csv"}]
-        )
+        side_effect=[
+            httpx.Response(200, json=[]),
+            httpx.Response(
+                200, json=[{"id": 11, "status": "complete", "download_url": "https://s3.example.com/c.csv"}]
+            ),
+        ]
     )
     respx.get("https://s3.example.com/c.csv").mock(
         return_value=httpx.Response(200, content=csv_bytes, headers={"content-type": "text/csv"})
@@ -301,6 +314,9 @@ def test_subscribers_export_cmd_exits_1_on_trigger_failure(
     fake_cookies, fake_publication_url, authed_env, cli_runner
 ):
     """A 500 from the trigger POST causes exit code 1 with error JSON to stderr."""
+    respx.get(f"{fake_publication_url}/api/v1/publication_export").mock(
+        return_value=httpx.Response(200, json=[])
+    )
     respx.post(f"{fake_publication_url}/api/v1/publication_export").mock(
         return_value=httpx.Response(500, json={"error": "internal server error"})
     )

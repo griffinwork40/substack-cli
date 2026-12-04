@@ -123,10 +123,38 @@ def redact(text: str, cookies: str) -> str:
     return result
 
 
+# Error type returned by Substack when a fresh browser sign-in is required
+# (observed 2026-12-04: file-download and subscriber-stats endpoints return
+# HTTP 403 with this type even when other endpoints accept the same cookie).
+_REAUTH_TYPE = "reauthentication_required"
+
+
+def reauthentication_hint() -> str:
+    """Return the user-facing hint for a Substack reauthentication_required
+    error.  These 403s are NOT cookie-expiry — the session is valid for other
+    endpoints; Substack is demanding a fresh browser sign-in before it will
+    serve certain sensitive endpoints (e.g. export file download).
+    """
+    return (
+        "Received HTTP 403: Substack requires a fresh sign-in for this action.\n"
+        "Sign out of Substack in your browser, sign back in, then copy the "
+        "updated session cookie and update it via "
+        f"`substack config set-cookies` or the {ENV_COOKIES} environment "
+        "variable.  (Your existing cookies are still valid for other "
+        "endpoints — this is NOT a cookie-expiry.)"
+    )
+
+
 def cookie_expiry_hint(status_code: int) -> Optional[str]:
     """401 or 403 -> a remediation string noting Substack uses both codes
     inconsistently for "not authenticated" and suggesting re-extraction.
-    Anything else -> None."""
+    Anything else -> None.
+
+    NOTE: does NOT cover reauthentication_required (HTTP 403 with
+    type==\"reauthentication_required\" in the JSON body) — that case is
+    handled in client._raise_for_status() with a more accurate hint via
+    reauthentication_hint().
+    """
     if status_code in (401, 403):
         return (
             f"Received HTTP {status_code}. Substack inconsistently uses both "

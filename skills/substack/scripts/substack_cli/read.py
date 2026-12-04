@@ -400,78 +400,134 @@ def get_publish_dashboard_summary(client: SubstackClient) -> dict:
 #
 # Substack exposes an async job surface for bulk CSV export:
 #
-#   POST /api/v1/publication_export  →  triggers a new job; returns a job id /
-#                                        job list envelope.
-#   GET  /api/v1/publication_export  →  returns the current job list; poll
-#                                        until status=="complete" and a
-#                                        download_url is present.
+#   POST /api/v1/publication_export  →  triggers a new job; response shape
+#                                        unverified (tried with empty body {}).
+#   GET  /api/v1/publication_export  →  returns a JSON list of job dicts.
 #
-# The POST body shape is uncertain (community-confirmed endpoint, unverified
-# body). An empty body `{}` is tried first (the most common pattern for
-# "fire-and-forget" export triggers in Substack's API). If the upload URL
-# field name or status sentinel differs from "download_url" / "complete",
-# the polling step leaves a clear TODO comment.
+# Real job shape observed 2026-12-04:
+#   {"id": "<opaque-string>", "publication_id": "...", "created_at": "<ISO>",
+#    "finished_at": "<ISO>", "url": "/api/v1/publication_export/<id>/file",
+#    "stage": "Finished", "included_data": "['email_stats']"}
 #
-# Confidence: medium — endpoint community-confirmed; body shape and exact
-# response fields are unverified. Re-probe with DevTools before trusting.
+# Key differences from the original assumptions:
+#   - Done marker is `stage == "Finished"` (case-insensitive), NOT `status == "complete"`.
+#   - Download address is a RELATIVE path under key `url`, NOT `download_url`.
+#   - `id` is an opaque string, NOT a numeric integer.
+#
+# Legacy shape (status/download_url) is still recognised for backward
+# compatibility with existing tests and older API responses.
+#
+# The POST body shape and in-progress/failed stage names are NOT observed —
+# see defensive comments in poll_csv_export().
+#
+# Confidence: medium — real job shape confirmed 2026-12-04; POST response
+# shape and non-Finished stage names are unverified.
 
 # How long to wait between poll attempts and the hard timeout.
 _EXPORT_POLL_INTERVAL_S = 5.0
 _EXPORT_POLL_TIMEOUT_S = 300.0  # 5 minutes max
 
 
+def _normalise_job_list(raw: object) -> list:
+    """Extract a list of job dicts from a /publication_export response.
+
+    Tolerates: bare list, {"exports":[…]} / {"jobs":[…]} / {"items":[…]} /
+    {"data":[…]} envelope, or a single job dict (returned directly).
+    Raises SubstackApiError when the shape is unrecognised.
+    """
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        for key in ("exports", "jobs", "items", "data"):
+            val = raw.get(key)
+            if isinstance(val, list):
+                return val
+        # Might be a single job dict returned directly.
+        return [raw]
+    raise SubstackApiError(
+        f"Unexpected /publication_export response shape: {type(raw).__name__}",
+        status_code=None,
+    )
+
+
+def _job_is_finished(job: dict) -> bool:
+    """Return True if *job* is in a terminal-success state.
+
+    Accepts both observed shapes:
+    - Real (2026-12-04): stage == "Finished" (compared case-insensitively)
+      with a `url` key present.
+    - Legacy / test: status == "complete" with a `download_url` key present.
+    """
+    stage = job.get("stage", "")
+    if isinstance(stage, str) and stage.lower() == "finished" and job.get("url"):
+        return True
+    # Legacy shape kept for backward compatibility.
+    if job.get("status") == "complete" and job.get("download_url"):
+        return True
+    return False
+
+
+def _job_download_url(job: dict) -> str:
+    """Return the download URL/path from a completed job dict.
+
+    Prefers the real `url` field (may be a relative path); falls back to
+    legacy `download_url`.
+    """
+    return job.get("url") or job.get("download_url") or ""
+
+
 def trigger_csv_export(client: SubstackClient) -> dict:
-    """Trigger a new subscriber CSV export job.
+    """Trigger a new subscriber CSV export job and return the raw API response.
 
     Issues POST /api/v1/publication_export with an empty body (the simplest
-    tried-first shape per the task spec — re-verify the body with DevTools
-    if this 400s or returns an unexpected shape).
+    tried-first shape — re-verify with DevTools if this 400s).
 
-    Returns the raw API response (a job object or a job-list envelope).
+    TODO(body-shape): if `{}` triggers a 400, try adding
+    `{"type": "subscribers"}` or `{"export_type": "subscribers"}` —
+    re-probe with DevTools capture on the Substack dashboard export page.
     """
-    # TODO(body-shape): if `{}` triggers a 400, try adding
-    # `{"type": "subscribers"}` or `{"export_type": "subscribers"}` —
-    # re-probe with DevTools capture on the Substack dashboard export page.
     return client.post("/api/v1/publication_export", json_body={})
 
 
-def poll_csv_export(client: SubstackClient, *, timeout_s: float = _EXPORT_POLL_TIMEOUT_S) -> dict:
-    """Poll GET /api/v1/publication_export until the most-recent job is done.
+def poll_csv_export(
+    client: SubstackClient,
+    *,
+    timeout_s: float = _EXPORT_POLL_TIMEOUT_S,
+    exclude_ids: Optional[set] = None,
+    job_id: Optional[object] = None,
+) -> dict:
+    """Poll GET /api/v1/publication_export until a NEW job is done.
 
-    Returns the completed job dict (fields: id, status, download_url, …).
-    Raises SubstackApiError if:
+    Returns the completed job dict.  Raises SubstackApiError if:
     - the endpoint returns an error response
-    - no complete job with a download_url appears before timeout_s expires
+    - no finished job appears before timeout_s expires
     - all jobs are in a terminal-failed state
 
-    Response-shape assumptions (medium confidence — re-verify with DevTools):
-    - The response is either a list of job dicts OR {"exports": [...]} envelope.
-    - A job dict has a "status" field that equals "complete" when done.
-    - A completed job has a "download_url" field containing the CSV download URL.
+    Real job shape (observed 2026-12-04):
+      stage == "Finished" (case-insensitive) + relative path in `url`.
+    Legacy shape also accepted:
+      status == "complete" + absolute URL in `download_url`.
+
+    Stale-job guard: a job that finished days ago must not be mistaken for
+    the one just triggered. Pass `job_id` (the id from the trigger response)
+    to consider only that job, and/or `exclude_ids` (the ids that existed
+    BEFORE the trigger) to ignore those. With neither, every job is a
+    candidate: only safe when the caller knows there is no older job.
+
+    Id-less jobs: when a guard is active (exclude_ids is not None OR job_id
+    is not None), any job that has no `id` field is silently dropped from
+    candidates — it cannot be distinguished from a pre-existing stale job.
+    When no guard is active, id-less jobs are kept (legacy / bare-list
+    responses with no ids still work).
+
+    NOTE: in-progress and failed stage names other than "Finished" have NOT
+    been observed (2026-12-04) — the failed-state check below uses heuristic
+    names ("failed", "error", "cancelled"); add confirmed names when known.
     """
     deadline = time.time() + timeout_s
     while True:
         raw = client.get("/api/v1/publication_export")
-
-        # Normalise: the response may be a bare list or an envelope.
-        if isinstance(raw, list):
-            jobs = raw
-        elif isinstance(raw, dict):
-            # Try common envelope keys; fall back to a single-job dict.
-            jobs = (
-                raw.get("exports")
-                or raw.get("jobs")
-                or raw.get("items")
-                or raw.get("data")
-            )
-            if jobs is None:
-                # Single job dict returned directly
-                jobs = [raw]
-        else:
-            raise SubstackApiError(
-                f"Unexpected /publication_export response shape: {type(raw).__name__}",
-                status_code=None,
-            )
+        jobs = _normalise_job_list(raw)
 
         if not isinstance(jobs, list):
             raise SubstackApiError(
@@ -479,50 +535,85 @@ def poll_csv_export(client: SubstackClient, *, timeout_s: float = _EXPORT_POLL_T
                 status_code=None,
             )
 
-        # Check for a completed job — take the most-recent one if multiple exist.
-        # Sort by id (descending) as a best-effort recency heuristic.
-        completed = [
+        # Filter out jobs that pre-dated the trigger (stale-job guard).
+        # A guard is active when either exclude_ids or job_id is supplied
+        # (even an empty exclude_ids set means the caller opted in to
+        # stale-job filtering).  When a guard is active, drop id-less jobs:
+        # None is not in any exclude_ids set (so they would pass the
+        # exclude_ids check) but they cannot be identified as new, making
+        # them indistinguishable from old finished jobs without an id.
+        _guard_active = exclude_ids is not None or job_id is not None
+        candidate_jobs = [
             j for j in jobs
             if isinstance(j, dict)
-            and j.get("status") == "complete"
-            and j.get("download_url")
+            and (not _guard_active or j.get("id") is not None)
+            and (exclude_ids is None or j.get("id") not in exclude_ids)
+            and (job_id is None or j.get("id") == job_id)
         ]
-        if completed:
-            completed.sort(key=lambda j: j.get("id", 0), reverse=True)
-            return completed[0]
+        _idless_ignored = (
+            sum(1 for j in jobs if isinstance(j, dict) and j.get("id") is None)
+            if _guard_active else 0
+        )
 
-        # Check for terminal failure.
+        # Check for a finished job among candidates.
+        finished = [j for j in candidate_jobs if _job_is_finished(j)]
+        if finished:
+            # Pick the most recent by created_at (ISO string sorts correctly).
+            # Do NOT sort by id — ids are opaque strings, not ordered integers.
+            finished.sort(key=lambda j: j.get("created_at", ""), reverse=True)
+            return finished[0]
+
+        # Check for terminal failure (heuristic stage names — unverified).
         failed = [
-            j for j in jobs
-            if isinstance(j, dict) and j.get("status") in ("failed", "error", "cancelled")
+            j for j in candidate_jobs
+            if isinstance(j, dict)
+            and (
+                j.get("status") in ("failed", "error", "cancelled")
+                or (isinstance(j.get("stage"), str)
+                    and j.get("stage", "").lower() in ("failed", "error", "cancelled"))
+            )
         ]
-        if failed and len(failed) == len(jobs):
+        if failed and len(failed) == len(candidate_jobs) and candidate_jobs:
+            status_val = failed[0].get("status") or failed[0].get("stage")
             raise SubstackApiError(
-                f"CSV export job failed with status={failed[0].get('status')!r}. "
+                f"CSV export job failed with status={status_val!r}. "
                 "Check the Substack dashboard for details.",
                 status_code=None,
                 body=failed[0],
             )
 
         if time.time() >= deadline:
-            # Surface the last-known statuses to aid debugging.
-            statuses = {j.get("status") for j in jobs if isinstance(j, dict)}
+            stages = {
+                j.get("stage") or j.get("status")
+                for j in candidate_jobs
+                if isinstance(j, dict)
+            }
+            idless_note = (
+                f"; {_idless_ignored} job(s) ignored for having no id"
+                if _idless_ignored
+                else ""
+            )
             raise SubstackApiError(
                 f"CSV export did not complete within {timeout_s:.0f}s "
-                f"(last seen statuses: {statuses}). "
+                f"(last seen stages: {stages}{idless_note}). "
                 "Try again — large exports can take several minutes.",
                 status_code=None,
             )
 
         print(
-            f"Waiting for CSV export … (jobs: {[j.get('status') for j in jobs if isinstance(j, dict)]})",
+            "Waiting for CSV export … "
+            f"(stages: {[j.get('stage') or j.get('status') for j in candidate_jobs if isinstance(j, dict)]})",
             file=sys.stderr,
         )
         time.sleep(_EXPORT_POLL_INTERVAL_S)
 
 
 def download_csv(client: SubstackClient, download_url: str) -> bytes:
-    """Download the CSV from the pre-signed URL returned by the export job.
+    """Download the CSV from the URL/path returned by the export job.
+
+    `download_url` may be an absolute HTTPS URL or a relative path
+    (e.g. "/api/v1/publication_export/<id>/file") — client.download()
+    resolves relative paths against the publication host automatically.
 
     Returns the raw bytes — caller decides whether to write to disk or stdout.
     """
@@ -882,10 +973,12 @@ def subscribers_export_cmd(
     large lists. The command:
 
     \b
-    1. Triggers a new export job (POST /api/v1/publication_export).
-    2. Polls GET /api/v1/publication_export until the job is complete.
-    3. Downloads the CSV from the returned URL.
-    4. Writes the CSV to stdout (default) or --output FILE.
+    1. Lists existing export jobs (GET /api/v1/publication_export), so an
+       older finished job is never mistaken for the new one.
+    2. Triggers a new export job (POST /api/v1/publication_export).
+    3. Polls GET /api/v1/publication_export until the NEW job is finished.
+    4. Downloads the CSV from the job's URL.
+    5. Writes the CSV to stdout (default) or --output FILE.
 
     \b
     CONFIDENCE NOTE: The export endpoint is community-confirmed but the
@@ -895,16 +988,40 @@ def subscribers_export_cmd(
     try:
         client = _make_client()
 
+        # Snapshot existing job ids BEFORE triggering, so a job that finished
+        # days ago is not mistaken for the new one. If the snapshot fails we
+        # stop here, before starting anything on the account: without it an
+        # old export could be handed back as if it were fresh.
+        existing_jobs = _normalise_job_list(client.get("/api/v1/publication_export"))
+        pre_existing_ids = {
+            j.get("id") for j in existing_jobs
+            if isinstance(j, dict) and j.get("id") is not None
+        }
+
         print("Triggering CSV export job …", file=sys.stderr)
-        trigger_csv_export(client)
+        trigger_resp = trigger_csv_export(client)
+
+        # When the trigger response names the new job, follow exactly that
+        # job. Its shape is unverified, so this is best effort; the snapshot
+        # above is the guard that always applies.
+        new_job_id = None
+        if isinstance(trigger_resp, dict):
+            candidate_id = trigger_resp.get("id")
+            if candidate_id is not None and candidate_id not in pre_existing_ids:
+                new_job_id = candidate_id
 
         print("Polling for export completion …", file=sys.stderr)
-        job = poll_csv_export(client, timeout_s=float(timeout))
+        job = poll_csv_export(
+            client,
+            timeout_s=float(timeout),
+            exclude_ids=pre_existing_ids,
+            job_id=new_job_id,
+        )
 
-        download_url = job.get("download_url")
+        download_url = _job_download_url(job)
         if not download_url:
             raise SubstackApiError(
-                f"Export job completed but no download_url in response: {job}",
+                f"Export job completed but no download URL in response: {job}",
                 status_code=None,
             )
 
