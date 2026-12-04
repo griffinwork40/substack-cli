@@ -95,10 +95,15 @@ def test_poll_csv_export_handles_single_job_dict(fake_cookies, fake_publication_
 
 @respx.mock
 def test_poll_csv_export_picks_most_recent_when_multiple_complete(fake_cookies, fake_publication_url):
-    """When multiple complete jobs exist, the one with the highest id wins."""
+    """When multiple complete jobs exist, the most recent by created_at wins.
+    (Recency is determined by created_at ISO timestamp, not by numeric id —
+    real job ids are opaque strings, not ordered integers.)
+    """
     jobs = [
-        {"id": 3, "status": "complete", "download_url": "https://s3.example.com/old.csv"},
-        {"id": 9, "status": "complete", "download_url": "https://s3.example.com/new.csv"},
+        {"id": 3, "status": "complete", "download_url": "https://s3.example.com/old.csv",
+         "created_at": "2026-11-01T00:00:00.000Z"},
+        {"id": 9, "status": "complete", "download_url": "https://s3.example.com/new.csv",
+         "created_at": "2026-12-01T00:00:00.000Z"},
     ]
     respx.get(f"{fake_publication_url}/api/v1/publication_export").mock(
         return_value=httpx.Response(200, json=jobs)

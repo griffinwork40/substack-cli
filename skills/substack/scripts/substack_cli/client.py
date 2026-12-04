@@ -10,7 +10,13 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from substack_cli.auth import build_headers, cookie_expiry_hint, redact
+from substack_cli.auth import (
+    _REAUTH_TYPE,
+    build_headers,
+    cookie_expiry_hint,
+    reauthentication_hint,
+    redact,
+)
 from substack_cli.models import extract_list, extract_pagination_meta
 
 # ---------------------------------------------------------------------------
@@ -117,12 +123,20 @@ class SubstackClient:
         # Build the base message
         message = f"Substack API error {status}: {body_str}"
 
-        # Append cookie expiry hint for 401/403
-        hint = cookie_expiry_hint(status)
-        if hint:
-            message = f"{message}\n{hint}"
-        elif status == 404:
-            message = f"Substack API error: {response.url.path} not found (404). {body_str}"
+        # Check for reauthentication_required BEFORE the generic 401/403 hint.
+        # Substack returns HTTP 403 with {"type": "reauthentication_required"}
+        # when a fresh browser sign-in is needed even though the session cookie
+        # is otherwise valid for other endpoints.  Gracefully fall back when
+        # the body is not JSON (body is a str in that case).
+        _body_type = body.get("type") if isinstance(body, dict) else None
+        if status == 403 and _body_type == _REAUTH_TYPE:
+            message = f"{message}\n{reauthentication_hint()}"
+        else:
+            hint = cookie_expiry_hint(status)
+            if hint:
+                message = f"{message}\n{hint}"
+            elif status == 404:
+                message = f"Substack API error: {response.url.path} not found (404). {body_str}"
 
         # Redact any cookie values that may have leaked into the message
         message = self._redact_message(message)
@@ -254,22 +268,65 @@ class SubstackClient:
         return self._request("DELETE", path, host=host, **params)
 
     def download(self, url: str) -> bytes:
-        """Fetch a raw URL (e.g. a pre-signed S3 download link) and return bytes.
+        """Fetch a file URL returned by an export job and return raw bytes.
 
-        Used for downloading CSV export files whose URL is an absolute HTTPS
-        address (not a publication-relative path). Throttled but NOT retried on
-        transport errors — re-requesting a pre-signed URL is safe, but the
-        simplest safe default is to surface the error and let the caller decide.
+        Handles two URL shapes observed in the wild:
+        - Relative path (e.g. "/api/v1/publication_export/<id>/file"): resolved
+          against the publication host; session cookies are sent (same origin).
+        - Absolute URL on the publication host: cookies are sent.
+        - Absolute URL on a DIFFERENT host (e.g. a pre-signed S3/GCS URL):
+          fetched WITHOUT the Substack session cookie to avoid leaking it to a
+          third-party storage host.  The URL itself is not logged (may contain
+          a pre-signed query string).
+
+        Not retried on transport errors — the simplest safe default is to
+        surface the error and let the caller decide.
         Raises SubstackApiError on non-2xx or transport errors.
+
+        NOTE: whether the file endpoint responds with raw CSV bytes or a
+        redirect to a pre-signed storage URL has not been directly observed
+        (2026-12-04).  httpx follows redirects by default; if the redirect
+        target is a third-party host, we detect the host mismatch and re-fetch
+        without cookies (see cross-host logic below).
         """
+        from urllib.parse import urlparse, urljoin
+
+        # Resolve relative URLs against the publication host.
+        if not url.startswith("http://") and not url.startswith("https://"):
+            url = urljoin(self._publication_url + "/", url.lstrip("/"))
+
+        pub_host = urlparse(self._publication_url).netloc
+        req_host = urlparse(url).netloc
+
         self._throttle()
         try:
-            response = self._httpx_client.get(url)
+            if req_host == pub_host:
+                # Same-origin: use the cookie-bearing client (follows redirects).
+                response = self._httpx_client.get(url)
+            else:
+                # Cross-origin (e.g. pre-signed S3): do NOT send Substack cookies.
+                with httpx.Client(timeout=self._timeout) as anon_client:
+                    response = anon_client.get(url)
         except httpx.HTTPError as exc:
             raise SubstackApiError(
                 self._redact_message(f"Download failed: {exc}"), status_code=None
             ) from exc
         self._last_request_time = time.time()
+
+        # If the cookie-bearing client followed a redirect to a third-party
+        # host, re-fetch the final URL without cookies.  (httpx follows
+        # redirects transparently; response.url reflects the final URL.)
+        final_host = response.url.host if hasattr(response, "url") else pub_host
+        if req_host == pub_host and final_host and final_host != pub_host:
+            try:
+                with httpx.Client(timeout=self._timeout) as anon_client:
+                    response = anon_client.get(str(response.url))
+            except httpx.HTTPError as exc:
+                raise SubstackApiError(
+                    self._redact_message(f"Download (redirect) failed: {exc}"),
+                    status_code=None,
+                ) from exc
+
         self._raise_for_status(response)
         return response.content
 
